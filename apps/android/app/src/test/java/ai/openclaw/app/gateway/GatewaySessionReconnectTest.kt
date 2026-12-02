@@ -315,12 +315,53 @@ class GatewaySessionReconnectTest {
     }
 
   @Test
-  fun manualReconnectResetsTheSameRetryLadder() = assertWakeResetsRetryLadder(manual = true)
+  fun maxReconnectDelayKeepsPersistentFailuresOnTheEightSecondTimer() =
+    runBlocking {
+      val dispatcher = ReconnectTestDispatcher()
+      val starts = ConcurrentLinkedQueue<Long>()
+      val ninthAttempt = CompletableDeferred<Unit>()
+      val server = startGatewayServer(json = Json) { _, _, _ -> }
+      server.server.dispatcher =
+        object : Dispatcher() {
+          override fun dispatch(request: RecordedRequest): MockResponse = MockResponse().setResponseCode(503)
+        }
+      val harness =
+        createReconnectHarness(
+          lifecycleDispatcher = dispatcher,
+          maxReconnectDelayMs = 8_000,
+          onDisconnected = { message ->
+            if (message == "Connecting…" || message == "Reconnecting…") {
+              starts += dispatcher.nowMs
+              if (starts.size == 9) ninthAttempt.complete(Unit)
+            }
+          },
+        )
+      try {
+        connectSession(harness.session, server.port)
+        withTimeout(60_000) {
+          repeat(8) { dispatcher.advanceNextTimeout() }
+          ninthAttempt.await()
+        }
+        val attempts = starts.toList()
+        for (i in 7..8) {
+          val intervalMs = attempts[i] - attempts[i - 1]
+          assertTrue("Capped attempt interval was ${intervalMs}ms", intervalMs <= 8_000)
+        }
+      } finally {
+        shutdownReconnectHarness(harness, server)
+      }
+    }
 
   @Test
-  fun networkAttachmentResetsTheSameRetryLadder() = assertWakeResetsRetryLadder(manual = false)
+  fun manualReconnectResetsTheSameRetryLadder() = assertWakeResetsRetryLadder { it.reconnect() }
 
-  private fun assertWakeResetsRetryLadder(manual: Boolean) =
+  @Test
+  fun networkAttachmentResetsTheSameRetryLadder() = assertWakeResetsRetryLadder { it.retryAfterNetworkRestore() }
+
+  @Test
+  fun skippedBackoffResetsTheSameRetryLadder() = assertWakeResetsRetryLadder { it.skipReconnectBackoff() }
+
+  private fun assertWakeResetsRetryLadder(wake: (GatewaySession) -> Unit) =
     runBlocking {
       val dispatcher = ReconnectTestDispatcher()
       val fourthAttempt = CompletableDeferred<Unit>()
@@ -353,7 +394,7 @@ class GatewaySessionReconnectTest {
           fourthAttempt.await()
         }
         val wokeAtMs = dispatcher.nowMs
-        if (manual) harness.session.reconnect() else harness.session.retryAfterNetworkRestore()
+        wake(harness.session)
         // The wake starts an immediate attempt; its failure gets the initial 595ms wait,
         // not the old target's next multi-second slot. No new loop is introduced.
         withTimeout(2_000) {
@@ -2466,6 +2507,7 @@ class GatewaySessionReconnectTest {
     webSocketFactory: ((OkHttpClient, Request, WebSocketListener) -> WebSocket)? = null,
     lifecycleDispatcher: CoroutineDispatcher = Dispatchers.IO,
     onConnectFailure: (GatewaySession.ErrorShape, Boolean) -> Unit = { _, _ -> },
+    maxReconnectDelayMs: Long = Long.MAX_VALUE,
   ): ReconnectHarness {
     val app = RuntimeEnvironment.getApplication()
     val sessionJob = SupervisorJob()
@@ -2485,6 +2527,7 @@ class GatewaySessionReconnectTest {
         connectTimeoutMs = connectTimeoutMs,
         webSocketFactory = webSocketFactory,
         lifecycleDispatcher = lifecycleDispatcher,
+        maxReconnectDelayMs = maxReconnectDelayMs,
       )
     return ReconnectHarness(session = session, sessionJob = sessionJob)
   }

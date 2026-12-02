@@ -61,6 +61,7 @@ import java.util.UUID
 private const val LEASE_WAIT_ATTEMPTS = 60
 private const val LEASE_WAIT_STEP_MS = 500L
 private const val MAX_SEND_CHARS = 4000
+private const val WEAR_MAX_RECONNECT_DELAY_MS = 8_000L // the watch connects only while in use, so never wait 30–60 s
 
 internal val wearOperatorScopePolicy =
   GatewayOperatorScopePolicy(
@@ -224,8 +225,10 @@ internal class WearDirectRuntime(
     object : ConnectivityManager.NetworkCallback() {
       override fun onAvailable(network: Network) {
         connectionLog("network available $network")
-        val current = synchronized(lock) { owner.takeIf { visible && !stopped } }
-        current?.session?.retryAfterNetworkRestore()
+        val current = synchronized(lock) { owner.takeIf { visible && !stopped } } ?: return
+        // Registering the callback reports the current network as available. Closing the attempt already opening on
+        // it cost a reconnect each time the watch was raised (Gateway "closed before connect" 20 ms in, 2026-12-01).
+        if (network == socketNetwork) current.session.skipReconnectBackoff() else current.session.retryAfterNetworkRestore()
       }
 
       override fun onLost(network: Network) = connectionLog("network lost $network")
@@ -243,6 +246,13 @@ internal class WearDirectRuntime(
           }
         val validated = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
         val key = "$network:$transport:$validated"
+        // LTE data coming back on the same network brings no onAvailable, so the loop would wait out its backoff.
+        if (validated && lastNetworkKey == "$network:$transport:false") {
+          connectionLog("network $network has internet again: skipping backoff")
+          val (session, nodeSession) = synchronized(lock) { owner?.session.takeIf { visible && !stopped } to nodeOwner?.session }
+          session?.skipReconnectBackoff()
+          nodeSession?.skipReconnectBackoff()
+        }
         if (key != lastNetworkKey) {
           lastNetworkKey = key
           connectionLog("default network $network transport=$transport validated=$validated")
@@ -453,7 +463,7 @@ internal class WearDirectRuntime(
     val session = synchronized(lock) { owner?.session } ?: return
     connectionLog("woken while disconnected: skipping backoff")
     // Unlike reconnect(), this leaves a handshake that is already under way alone.
-    session.retryAfterNetworkRestore()
+    session.skipReconnectBackoff()
   }
 
   fun reconnect() {
@@ -578,6 +588,7 @@ internal class WearDirectRuntime(
         scope = scope,
         identityStore = identity,
         deviceAuthStore = tokens,
+        maxReconnectDelayMs = WEAR_MAX_RECONNECT_DELAY_MS,
         onConnected = { hello ->
           connectionLog("connected")
           connected(intent, endpoint, hello)
@@ -729,6 +740,7 @@ internal class WearDirectRuntime(
         scope = scope,
         identityStore = identity,
         deviceAuthStore = tokens,
+        maxReconnectDelayMs = WEAR_MAX_RECONNECT_DELAY_MS,
         onConnected = { publish(intent) { copy(locationShared = true) } },
         onDisconnected = { publish(intent) { copy(locationShared = false) } },
         onEvent = { _, _ -> },

@@ -361,6 +361,8 @@ class GatewaySession(
   private val webSocketFactory: ((OkHttpClient, Request, WebSocketListener) -> WebSocket)? = null,
   private val lifecycleDispatcher: CoroutineDispatcher = Dispatchers.IO,
   private val ingressAuthorizationProvider: ((GatewayEndpoint) -> GatewayIngressAuthorization?)? = null,
+  // A client that only connects while someone is looking at it (the watch) should not sit in the 30–60 s outage band.
+  private val maxReconnectDelayMs: Long = Long.MAX_VALUE,
 ) {
   private companion object {
     // Keep connect timeout above observed gateway unauthorized close on lower-end devices.
@@ -646,6 +648,18 @@ class GatewaySession(
   /** Wakes transport backoff without overriding a deliberate auth-failure pause. */
   fun retryAfterNetworkRestore() {
     signalReconnect(resumeAuthPaused = false)
+  }
+
+  /**
+   * Ends a backoff wait now, without closing anything: an attempt under way keeps going, and if it fails the next one
+   * starts at once. Unlike [retryAfterNetworkRestore], a handshake that is still being set up is not thrown away.
+   */
+  fun skipReconnectBackoff() {
+    synchronized(lifecycleLock) {
+      val target = desired ?: return
+      if (target.reconnectPausedForAuthFailure || currentConnection?.isReady() == true) return
+      reconnectSignal.trySend(Unit)
+    }
   }
 
   private fun signalReconnect(resumeAuthPaused: Boolean) {
@@ -2373,7 +2387,7 @@ class GatewaySession(
         if (err is CancellationException) throw err
         target.attempt = (target.attempt + 1).coerceAtMost(10)
         if (desired !== target || target.reconnectPausedForAuthFailure) continue
-        if (awaitGatewayReconnectSignal(reconnectSignal, gatewayReconnectDelayMs(target.attempt))) {
+        if (awaitGatewayReconnectSignal(reconnectSignal, minOf(gatewayReconnectDelayMs(target.attempt), maxReconnectDelayMs))) {
           target.attempt = 0
         }
       }
