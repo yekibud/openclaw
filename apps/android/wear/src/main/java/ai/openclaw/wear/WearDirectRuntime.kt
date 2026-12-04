@@ -215,10 +215,13 @@ internal class WearDirectRuntime(
 
   private val connectivity = context.getSystemService(ConnectivityManager::class.java)
   private val diagnosticsEnabled = context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
+  private val diagFile = if (diagnosticsEnabled) WearDiagFile(context) else null
 
   /** Debug builds only: connection lifecycle with reasons, to tell network loss from Gateway closes. */
   private fun connectionLog(message: String) {
-    if (diagnosticsEnabled) Log.i("WearConnDiag", message)
+    if (!diagnosticsEnabled) return
+    Log.i("WearConnDiag", message)
+    diagFile?.append(message)
   }
 
   private val networkCallback =
