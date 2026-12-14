@@ -185,6 +185,7 @@ private fun WearDirectContent(
     }
     // Never wait in silence: say it did not get through, then listen (or wait for a hold) again.
     android.util.Log.w("WearVoiceChat", "send failed; telling the user")
+    (context.applicationContext as? WearApplication)?.diagFile?.append("voice: send failed; telling the user")
     awaitingReplySince = null
     runtime.abandonPendingSend()
     voiceChat.replyStarted()

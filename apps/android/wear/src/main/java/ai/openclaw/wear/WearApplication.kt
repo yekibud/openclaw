@@ -1,6 +1,7 @@
 package ai.openclaw.wear
 
 import android.app.Application
+import android.content.pm.ApplicationInfo
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
@@ -20,6 +21,11 @@ class WearApplication : Application() {
   internal val directRuntime: WearDirectRuntime by lazy { WearDirectRuntime(this, processScope) }
 
   internal val spokenLog: WearSpokenLog by lazy { WearSpokenLog(File(filesDir, WearSpokenLog.FILE_NAME)) }
+
+  /** Debug builds only: one writer for the on-watch diagnostics file, shared by the connection, voice chat and speaker logs. */
+  internal val diagFile: WearDiagFile? by lazy {
+    if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) WearDiagFile(this) else null
+  }
 
   internal val gatewayRepository: WearGatewayRepository by lazy {
     WearGatewayRepository(proxyClient)

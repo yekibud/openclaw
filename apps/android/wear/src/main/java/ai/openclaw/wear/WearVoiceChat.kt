@@ -25,8 +25,14 @@ internal enum class WearVoiceChatState { Off, Listening, Sending, Speaking, Wait
  */
 internal class WearVoiceChat(
   private val context: Context,
+  private val diag: WearDiagFile? = (context.applicationContext as? WearApplication)?.diagFile,
   private val onUtterance: (String) -> Unit,
 ) {
+  private fun log(message: String) {
+    Log.i(TAG, message)
+    diag?.append("voice: $message")
+  }
+
   private val main = Handler(Looper.getMainLooper())
   private val _state = MutableStateFlow(WearVoiceChatState.Off)
   val state: StateFlow<WearVoiceChatState> = _state.asStateFlow()
@@ -82,7 +88,7 @@ internal class WearVoiceChat(
         return@post
       }
       if (_state.value != WearVoiceChatState.Speaking) return@post
-      Log.i(TAG, "interrupted by touch")
+      log("interrupted by touch")
       endBargeIn(interrupted = true)
       listen()
     }
@@ -99,14 +105,14 @@ internal class WearVoiceChat(
   fun start(greeting: Boolean) =
     main.post {
       if (_state.value != WearVoiceChatState.Off) return@post
-      Log.i(TAG, "start greeting=$greeting")
+      log("start greeting=$greeting")
       lastHeardMillis = SystemClock.elapsedRealtime()
       if (greeting) _state.value = WearVoiceChatState.Speaking else listen()
     }
 
   fun stop(): Boolean =
     main.post {
-      if (_state.value != WearVoiceChatState.Off) Log.i(TAG, "stop")
+      if (_state.value != WearVoiceChatState.Off) log("stop")
       endBargeIn(interrupted = true)
       main.removeCallbacks(closeIfIdle)
       pushToTalkOnly = false
@@ -134,7 +140,7 @@ internal class WearVoiceChat(
   /** No reply came (failed send, timeout): listen again rather than leave voice chat stuck. */
   fun replyMissing() =
     main.post {
-      Log.w(TAG, "no reply; listening again")
+      log("no reply; listening again")
       replyFinished()
     }
 
@@ -142,7 +148,7 @@ internal class WearVoiceChat(
     main.post {
       if (_state.value == WearVoiceChatState.Off) return@post
       held = true
-      if (!pushToTalkOnly) Log.i(TAG, "push-to-talk on")
+      if (!pushToTalkOnly) log("push-to-talk on")
       pushToTalkOnly = true
       main.removeCallbacks(closeIfIdle)
       sendOnResult = false
@@ -223,7 +229,7 @@ internal class WearVoiceChat(
       stop()
       return
     }
-    Log.i(TAG, "send chars=${text.length}")
+    log("send chars=${text.length}")
     _state.value = WearVoiceChatState.Sending
     onUtterance(text)
   }
@@ -246,7 +252,7 @@ internal class WearVoiceChat(
             return
           }
           // Words in the pause: the reply ends here and these words start the next request.
-          Log.i(TAG, "interrupted by voice")
+          log("interrupted by voice")
           _state.value = WearVoiceChatState.Listening
           endBargeIn(interrupted = true)
         }
@@ -293,7 +299,7 @@ internal class WearVoiceChat(
           return
         }
         if (_state.value != WearVoiceChatState.Listening) return
-        Log.i(TAG, "recognizer error=$error collected=${heard.isNotEmpty()}")
+        log("recognizer error=$error collected=${heard.isNotEmpty()}")
         when {
           // Silence after what was already said: the utterance is complete.
           heard.isNotEmpty() && !held -> send()

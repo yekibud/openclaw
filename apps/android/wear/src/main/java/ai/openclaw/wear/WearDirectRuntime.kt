@@ -215,7 +215,7 @@ internal class WearDirectRuntime(
 
   private val connectivity = context.getSystemService(ConnectivityManager::class.java)
   private val diagnosticsEnabled = context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
-  private val diagFile = if (diagnosticsEnabled) WearDiagFile(context) else null
+  private val diagFile = (context.applicationContext as? WearApplication)?.diagFile
 
   /** Debug builds only: connection lifecycle with reasons, to tell network loss from Gateway closes. */
   private fun connectionLog(message: String) {
@@ -235,6 +235,19 @@ internal class WearDirectRuntime(
       }
 
       override fun onLost(network: Network) = connectionLog("network lost $network")
+
+      // Android cuts this app's network ~6 s after the screen turns off (2026-12-14); the retry loop then backs off on
+      // DNS failures. Unblocked (screen back on) is the moment a retry can succeed, so skip the remaining wait.
+      override fun onBlockedStatusChanged(
+        network: Network,
+        blocked: Boolean,
+      ) {
+        connectionLog("network $network blocked for this app=$blocked")
+        if (blocked) return
+        val (session, nodeSession) = synchronized(lock) { owner?.session.takeIf { visible && !stopped } to nodeOwner?.session }
+        session?.skipReconnectBackoff()
+        nodeSession?.skipReconnectBackoff()
+      }
 
       override fun onCapabilitiesChanged(
         network: Network,
@@ -263,6 +276,27 @@ internal class WearDirectRuntime(
         if (validated) moveToDefaultNetwork(network)
       }
     }
+
+  private val screenReceiver =
+    object : android.content.BroadcastReceiver() {
+      override fun onReceive(
+        context: Context,
+        intent: android.content.Intent,
+      ) {
+        connectionLog(if (intent.action == android.content.Intent.ACTION_SCREEN_ON) "screen on" else "screen off")
+      }
+    }
+
+  init {
+    if (diagnosticsEnabled) {
+      val filter =
+        android.content.IntentFilter().apply {
+          addAction(android.content.Intent.ACTION_SCREEN_ON)
+          addAction(android.content.Intent.ACTION_SCREEN_OFF)
+        }
+      runCatching { context.applicationContext.registerReceiver(screenReceiver, filter) }
+    }
+  }
 
   // A socket stays on the network it was opened on. Wear wakes on LTE and brings Wi-Fi back seconds later, then
   // tears LTE data down ~30 s after that ("Software caused connection abort"), which kills Talk mid-session; so
@@ -548,9 +582,13 @@ internal class WearDirectRuntime(
     socketNetwork = connectivity.activeNetwork
     publish(intent) { copy(status = "Connecting") }
     var fingerprint = acceptedFingerprint
-    if (endpoint.tlsEnabled && fingerprint == null) {
+    // Once a public-DNS endpoint has validated against the system CA store, the session's own TLS check (platform CA +
+    // hostname) is the whole decision; the probe only adds a DNS round trip that can hang on a dying network.
+    val caTrusted = isGatewayTlsSystemTrustCandidate(endpoint.host) && store.getString(caTrustedKey(endpoint)) != null
+    if (endpoint.tlsEnabled && fingerprint == null && !caTrusted) {
       val probe = tlsProbe.probe(endpoint.host, endpoint.port)
       if (!current(intent)) return
+      probe.failure?.let { connectionLog("tls probe failed: $it") }
       when (val trust = decideGatewayTlsTrust(store.getString("gateway.tls.${endpoint.stableId}"), isGatewayTlsSystemTrustCandidate(endpoint.host), probe)) {
         GatewayTlsTrustDecision.SystemTrusted -> {
           if (store.getString(caTrustedKey(endpoint)) == null) store.putStringSynchronously(caTrustedKey(endpoint), "1")
