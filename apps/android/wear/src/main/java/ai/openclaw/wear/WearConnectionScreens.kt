@@ -211,6 +211,13 @@ private fun WearDirectContent(
       if (voiceChat.state.value == WearVoiceChatState.Sending) voiceChat.replyMissing()
     }
   }
+  LaunchedEffect(state.unansweredSend) {
+    if (state.unansweredSend == null) return@LaunchedEffect
+    delay(VOICE_CHAT_LATE_ANSWER_MS)
+    if (awaitingReplySince == null) return@LaunchedEffect
+    awaitingReplySince = null // also lets the screen turn off again
+    voiceChat.noAnswer()
+  }
   val latestAssistant = state.messages.lastOrNull { it.role == "assistant" }
   val latestAssistantKey = latestAssistant?.let { "${it.id}:${it.timestamp}:${it.text.hashCode()}" }
   var seenAssistantKey by remember { mutableStateOf(latestAssistantKey) }
@@ -892,6 +899,9 @@ private const val PUSH_TO_TALK_HOLD_MS = 300L
 private const val TALK_DIM_BRIGHTNESS = 0.15f
 private const val TALK_BRIGHT_AFTER_TOUCH_MS = 8_000L
 private const val VOICE_CHAT_REPLY_TIMEOUT_MS = 120_000L
+
+/** An answer that reached the history together with the end of the run is read instead of closing voice chat. */
+private const val VOICE_CHAT_LATE_ANSWER_MS = 1_500L
 private const val VOICE_CHAT_SEND_RETRY_MS = 10_000L
 private const val VOICE_CHAT_ACK_MS = 8_000L
 private const val VOICE_CHAT_CONNECT_MS = 10_000L

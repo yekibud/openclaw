@@ -74,56 +74,82 @@ internal class WearReplySpeaker(
   private var replyStarted = false
   private val silentNetworkVoice = Runnable { onNetworkVoiceSilent() }
 
+  private val appContext = context.applicationContext
+  private var engineGeneration = 0
+  private var engineReplaced = false // at most once per reply
+
+  private val progressListener =
+    object : UtteranceProgressListener() {
+      override fun onStart(utteranceId: String) {
+        handler.post {
+          if (utteranceId in replyUtterances && !replyStarted) {
+            replyStarted = true
+            log("started")
+          }
+          if (!closed && activeUtterance == utteranceId) _isSpeaking.value = true
+        }
+      }
+
+      override fun onDone(utteranceId: String) = finish(utteranceId, failed = false)
+
+      @Suppress("OVERRIDE_DEPRECATION")
+      override fun onError(utteranceId: String) = finish(utteranceId, failed = true)
+
+      override fun onError(
+        utteranceId: String,
+        errorCode: Int,
+      ) {
+        log("engine error $errorCode")
+        finish(utteranceId, failed = true)
+      }
+
+      override fun onStop(
+        utteranceId: String,
+        interrupted: Boolean,
+      ) = finish(utteranceId, failed = false)
+    }
+
   init {
     if (diag != null) audioManager?.registerAudioDeviceCallback(deviceCallback, handler)
-    handler.post {
-      engine =
-        TextToSpeech(context.applicationContext) { status ->
-          handler.post {
-            if (!closed) {
-              ready = status == TextToSpeech.SUCCESS
-              initializationFailed = !ready
-              if (ready) {
-                configureEngine()
-              } else if (pendingText != null) {
-                fail()
-              }
+    handler.post { createEngine() }
+  }
+
+  private fun createEngine() {
+    val generation = ++engineGeneration
+    ready = false
+    initializationFailed = false
+    engine =
+      TextToSpeech(appContext) { status ->
+        handler.post {
+          if (!closed && generation == engineGeneration) {
+            ready = status == TextToSpeech.SUCCESS
+            initializationFailed = !ready
+            if (ready) {
+              configureEngine()
+            } else if (pendingText != null) {
+              fail()
             }
           }
-        }.also { created ->
-          created.setOnUtteranceProgressListener(
-            object : UtteranceProgressListener() {
-              override fun onStart(utteranceId: String) {
-                handler.post {
-                  if (utteranceId in replyUtterances && !replyStarted) {
-                    replyStarted = true
-                    log("started")
-                  }
-                  if (!closed && activeUtterance == utteranceId) _isSpeaking.value = true
-                }
-              }
-
-              override fun onDone(utteranceId: String) = finish(utteranceId, failed = false)
-
-              @Suppress("OVERRIDE_DEPRECATION")
-              override fun onError(utteranceId: String) = finish(utteranceId, failed = true)
-
-              override fun onError(
-                utteranceId: String,
-                errorCode: Int,
-              ) {
-                log("engine error $errorCode")
-                finish(utteranceId, failed = true)
-              }
-
-              override fun onStop(
-                utteranceId: String,
-                interrupted: Boolean,
-              ) = finish(utteranceId, failed = false)
-            },
-          )
         }
-    }
+      }.also { it.setOnUtteranceProgressListener(progressListener) }
+  }
+
+  /**
+   * Read [text] with a new engine. The engine's service can die under a running app (a Play Store update of Google's
+   * speech package kills it, 2026-12-14); the old handle still looks ready but refuses every text from then on.
+   */
+  private fun replaceEngine(
+    text: String,
+    pace: WearSpeechPace,
+  ) {
+    log("replacing the engine")
+    engineReplaced = true
+    handler.removeCallbacks(silentNetworkVoice)
+    activeUtterance = null
+    pendingText = text
+    pendingPace = pace
+    engine?.shutdown()
+    createEngine()
   }
 
   private fun configureEngine() {
@@ -177,6 +203,7 @@ internal class WearReplySpeaker(
     }
     handler.post {
       if (closed) return@post
+      engineReplaced = false
       speakReady(normalized, pace, onDone)
     }
   }
@@ -191,7 +218,7 @@ internal class WearReplySpeaker(
     log("speak chars=${text.length} ready=$ready ${outputs()}")
     if (initializationFailed) {
       log("engine failed to initialize")
-      fail()
+      if (engineReplaced) fail() else replaceEngine(text, pace)
       return
     }
     if (!ready) {
@@ -254,7 +281,7 @@ internal class WearReplySpeaker(
     log("voice=${currentEngine.voice?.name} local=$localVoice")
     if (result != TextToSpeech.SUCCESS) {
       log("engine refused the text: $result")
-      finish(last, failed = true)
+      if (engineReplaced) finish(last, failed = true) else replaceEngine(text, pace)
     }
   }
 

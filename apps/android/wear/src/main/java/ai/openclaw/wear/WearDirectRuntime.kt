@@ -124,6 +124,8 @@ internal data class WearDirectState(
   val pendingSend: WearDirectSend? = null,
   val sending: Boolean = false,
   val sendUnknown: Boolean = false,
+  /** Key of the user's latest message once its run ended without an answer, as Claw does with background talk. */
+  val unansweredSend: String? = null,
   val approvals: List<WearApproval> = emptyList(),
   val approvalsReady: Boolean = false,
   val approvalsIncomplete: Boolean = false,
@@ -158,6 +160,7 @@ internal class WearDirectRuntime(
   private var nodeOwner: NodeOwner? = null
   private var feed = WearApprovalFeed()
   private var conversation = 0L
+  private var lastSendKey: String? = null
   private var historyRevision = 0L
   private var chatRevision = 0L
   private var transcriptRevision = 0L
@@ -1192,7 +1195,8 @@ internal class WearDirectRuntime(
         val note = spokenLog?.takeNoteForNextMessage().orEmpty()
         // Input can return before foreground reconnection is ready. Retain it without automatic replay.
         WearDirectSend(sessionKey, (note + text).take(MAX_SEND_CHARS), state.sessionAgentId).also {
-          mutableState.value = state.copy(pendingSend = it, error = null)
+          lastSendKey = it.key
+          mutableState.value = state.copy(pendingSend = it, unansweredSend = null, error = null)
         }
       }
     send(attempt)
@@ -1488,7 +1492,15 @@ internal class WearDirectRuntime(
               },
             messages = if (terminal && message != null) (state.messages + message).takeLast(20) else state.messages,
           )
-        if (terminal) scope.launch { capture()?.let { runCatching { loadHistory(it) } } }
+        val unanswered = run != null && run == lastSendKey && message == null && endedWithoutAnswer(obj)
+        if (terminal) {
+          scope.launch {
+            val request = capture() ?: return@launch
+            // The history can still hold an answer that the event did not carry, so it goes first.
+            if (runCatching { loadHistory(request) }.isFailure || !unanswered) return@launch
+            commit(request) { if (run == lastSendKey) mutableState.value = mutableState.value.copy(unansweredSend = run) }
+          }
+        }
       } else if ((event == "session.message" || (event == "sessions.changed" && obj.text("phase") == "message")) && matchesSelectedSession(obj)) {
         transcriptRevision += 1
         historyRevision += 1
@@ -1524,6 +1536,17 @@ internal class WearDirectRuntime(
     synchronized(lock) { if (generation == intent) mutableState.value = mutableState.value.update() }
   }
 }
+
+// The Gateway's exact notice (MISSING_REPLY_NOTICE_TEXT). Its longer variant warns that actions may have run, and other
+// errors are failures: the user is owed more than silence for those.
+private const val NO_ANSWER_NOTICE = "No answer was returned. Ask again if you still need one."
+
+private fun endedWithoutAnswer(chatEvent: JsonObject): Boolean =
+  when (chatEvent.text("state")) {
+    "final" -> true
+    "error" -> chatEvent.text("errorMessage") == NO_ANSWER_NOTICE
+    else -> false
+  }
 
 internal fun directChatMessage(value: kotlinx.serialization.json.JsonElement?): WearChatMessage? {
   val obj = value as? JsonObject ?: return null

@@ -1143,6 +1143,43 @@ class WearDirectRuntimeTest {
   }
 
   @Test
+  fun runEndingWithoutAnswerReportsTheUsersSend() =
+    conversationTest {
+      for ((state, error) in listOf("final" to null, "error" to NO_ANSWER)) {
+        val run = endRunWithoutMessage(state, error)
+        assertEquals("The end of the run must wait for the history", null, runtime.state.value.unansweredSend)
+        next(gateway.histories).reply(history("Earlier answer"))
+        await { runtime.state.value.takeIf { it.unansweredSend == run } }
+      }
+      val (sendWork, send) = beginSend()
+      assertEquals("A new message starts unanswered-free", null, runtime.state.value.unansweredSend)
+      send.acknowledge("started")
+      finish(sendWork)
+    }
+
+  @Test
+  fun failuresAnswersAndForeignRunsAreNotReportedAsUnanswered() =
+    conversationTest {
+      for ((state, error) in listOf("error" to "Model timed out", "error" to "$NO_ANSWER Note: some tool actions may have run.", "aborted" to null)) {
+        endRunWithoutMessage(state, error)
+        next(gateway.histories).reply(history("After $state $error"))
+        await { runtime.state.value.takeIf { it.messages.singleOrNull()?.text == "After $state $error" } }
+        assertEquals("$state $error", null, runtime.state.value.unansweredSend)
+      }
+      val (sendWork, send) = beginSend()
+      send.acknowledge("started")
+      finish(sendWork)
+      gateway.chatEnd("another-run", "final", null)
+      next(gateway.histories).reply(history("After a foreign run"))
+      await { runtime.state.value.takeIf { it.messages.singleOrNull()?.text == "After a foreign run" } }
+      assertEquals(null, runtime.state.value.unansweredSend)
+      gateway.chat(checkNotNull(send.params.text("idempotencyKey")), "An answer", state = "final")
+      next(gateway.histories).reply(history("An answer"))
+      await { runtime.state.value.takeIf { it.messages.singleOrNull()?.text == "An answer" } }
+      assertEquals(null, runtime.state.value.unansweredSend)
+    }
+
+  @Test
   fun chatEventsSupersedeAcknowledgementsWithoutReplacingLiveRunOrText() =
     conversationTest {
       for ((status, newerRun) in listOf("started" to false, "in_flight" to true, "ok" to true, "timeout" to true)) {
@@ -2108,6 +2145,18 @@ class WearDirectRuntimeTest {
 
     fun runCurrent() = scheduler.runCurrent()
 
+    suspend fun endRunWithoutMessage(
+      state: String,
+      error: String?,
+    ): String {
+      val (sendWork, send) = beginSend()
+      val run = checkNotNull(send.params.text("idempotencyKey"))
+      send.acknowledge("started")
+      finish(sendWork)
+      gateway.chatEnd(run, state, error)
+      return run
+    }
+
     suspend fun observeTerminal(
       run: String,
       terminal: String,
@@ -2435,6 +2484,20 @@ class WearDirectRuntimeTest {
       },
     )
 
+    fun chatEnd(
+      run: String,
+      state: String,
+      error: String?,
+    ) = event(
+      "chat",
+      buildJsonObject {
+        put("sessionKey", "agent:main:main")
+        put("runId", run)
+        put("state", state)
+        error?.let { put("errorMessage", it) }
+      },
+    )
+
     fun event(
       name: String,
       payload: JsonObject,
@@ -2569,3 +2632,5 @@ class WearDirectRuntimeTest {
     }
   }
 }
+
+private const val NO_ANSWER = "No answer was returned. Ask again if you still need one."

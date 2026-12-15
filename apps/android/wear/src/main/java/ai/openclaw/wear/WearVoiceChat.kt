@@ -144,6 +144,14 @@ internal class WearVoiceChat(
       replyFinished()
     }
 
+  /** Claw gave no answer, as it does with background talk: close instead of sending the room more of it. */
+  fun noAnswer() =
+    main.post {
+      if (_state.value != WearVoiceChatState.Sending) return@post
+      log("no answer from Claw; ${if (pushToTalkOnly) "waiting for a hold" else "closing"}")
+      if (pushToTalkOnly) waitForHold() else stop()
+    }
+
   fun holdStart() =
     main.post {
       if (_state.value == WearVoiceChatState.Off) return@post
