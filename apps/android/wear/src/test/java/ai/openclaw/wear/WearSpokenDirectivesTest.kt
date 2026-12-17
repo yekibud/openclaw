@@ -91,4 +91,12 @@ class WearTalkStopPhraseTest {
       "That'll do for the groceries, now add a reminder to call Mom",
     ).forEach { org.junit.Assert.assertFalse(it, isTalkStopPhrase(it)) }
   }
+
+  @Test
+  fun requestsCutOffMidSentenceSoundUnfinished() {
+    listOf("Ed and all the event is prior to the", "add an event for", "when is the", "look through the", "call it dinner with…")
+      .forEach { org.junit.Assert.assertTrue(it, soundsUnfinished(it)) }
+    listOf("next", "move to today and do next", "can't you get a list of rooms", "put the other event two days before it", "yes")
+      .forEach { org.junit.Assert.assertFalse(it, soundsUnfinished(it)) }
+  }
 }

@@ -49,3 +49,12 @@ internal fun isTalkStopPhrase(utterance: String): Boolean {
     }
   }
 }
+
+private val UNFINISHED_ENDING =
+  Regex(
+    """\b(?:a|an|the|my|your|his|her|our|their|to|for|of|with|from|at|in|on|by|about|before|after|until|between|than|and|or|but|because|if|called|named|prior)\W*$""",
+    RegexOption.IGNORE_CASE,
+  )
+
+/** True when [utterance] stops on a word that needs more after it ("add an event for", "when is the"). */
+internal fun soundsUnfinished(utterance: String): Boolean = UNFINISHED_ENDING.containsMatchIn(utterance)

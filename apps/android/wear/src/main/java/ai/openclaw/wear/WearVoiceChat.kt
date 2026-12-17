@@ -50,6 +50,10 @@ internal class WearVoiceChat(
   // The recognizer ends an utterance at the first short pause ("okay, check my …"), so pieces are collected here and
   // sent only after a quiet follow-up window (or when the hold ends).
   private val heard = StringBuilder()
+
+  // The current piece so far: the recognizer can end it with ERROR_NO_MATCH even after reporting words.
+  private var partial = ""
+  private var unclearPieces = 0
   private val sendIfQuiet =
     Runnable {
       if (_state.value == WearVoiceChatState.Listening && !speechActive && !held && heard.isNotEmpty()) send()
@@ -119,6 +123,7 @@ internal class WearVoiceChat(
       held = false
       sendOnResult = false
       heard.clear()
+      unclearPieces = 0
       main.removeCallbacks(sendIfQuiet)
       recognizer?.cancel()
       recognizer?.destroy()
@@ -212,10 +217,11 @@ internal class WearVoiceChat(
       }
     current.cancel() // a second startListening on a busy recognizer fails with ERROR_RECOGNIZER_BUSY
     speechActive = false
+    partial = ""
     val intent =
       Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
         putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-        putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+        putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
         putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, END_OF_SPEECH_SILENCE_MS)
         putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, END_OF_SPEECH_SILENCE_MS)
@@ -223,9 +229,16 @@ internal class WearVoiceChat(
     current.startListening(intent)
   }
 
+  /** Send once the user stays quiet: soon after a whole request, later when it stops mid-sentence ("add an event for"). */
+  private fun sendAfterQuiet() {
+    main.removeCallbacks(sendIfQuiet)
+    main.postDelayed(sendIfQuiet, if (soundsUnfinished(heard.toString())) UNFINISHED_FOLLOW_UP_MS else FOLLOW_UP_MS)
+  }
+
   private fun send() {
     main.removeCallbacks(sendIfQuiet)
     sendOnResult = false
+    unclearPieces = 0
     val text = heard.toString().trim()
     heard.clear()
     recognizer?.cancel()
@@ -247,34 +260,30 @@ internal class WearVoiceChat(
   private val listener =
     object : RecognitionListener {
       override fun onResults(results: Bundle?) {
+        val text = firstResult(results)
+        if (text.isEmpty()) {
+          onError(SpeechRecognizer.ERROR_NO_MATCH)
+          return
+        }
+        onWords(text)
+      }
+
+      private fun onWords(text: String) {
         speechActive = false
-        val text =
-          results
-            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-            ?.firstOrNull()
-            ?.trim()
-            .orEmpty()
+        partial = ""
         if (bargeIn != null) {
-          if (text.isEmpty()) {
-            onError(SpeechRecognizer.ERROR_NO_MATCH)
-            return
-          }
           // Words in the pause: the reply ends here and these words start the next request.
           log("interrupted by voice")
           _state.value = WearVoiceChatState.Listening
           endBargeIn(interrupted = true)
         }
         if (_state.value != WearVoiceChatState.Listening) return
-        if (text.isNotEmpty()) {
-          lastHeardMillis = SystemClock.elapsedRealtime()
-          if (heard.isNotEmpty()) heard.append(' ')
-          heard.append(text)
-        }
+        lastHeardMillis = SystemClock.elapsedRealtime()
+        unclearPieces = 0
+        if (heard.isNotEmpty()) heard.append(' ')
+        heard.append(text)
+        log("heard chars=${text.length} unfinished=${soundsUnfinished(heard.toString())}")
         when {
-          heard.isEmpty() -> {
-            onError(SpeechRecognizer.ERROR_NO_MATCH)
-          }
-
           sendOnResult -> {
             send()
           }
@@ -290,12 +299,13 @@ internal class WearVoiceChat(
 
           else -> {
             listen()
-            main.postDelayed(sendIfQuiet, FOLLOW_UP_MS)
+            sendAfterQuiet()
           }
         }
       }
 
       override fun onError(error: Int) {
+        val spoke = speechActive
         speechActive = false
         if (bargeIn != null) {
           // Noise or nothing understood: keep the pause open while there is time, otherwise the reply goes on.
@@ -307,18 +317,55 @@ internal class WearVoiceChat(
           return
         }
         if (_state.value != WearVoiceChatState.Listening) return
-        log("recognizer error=$error collected=${heard.isNotEmpty()}")
+        log("recognizer error=$error collected=${heard.isNotEmpty()} spoke=$spoke partial=${partial.length}")
+        if (partial.isNotEmpty()) {
+          onWords(partial)
+          return
+        }
         when {
-          // Silence after what was already said: the utterance is complete.
-          heard.isNotEmpty() && !held -> send()
+          heard.isNotEmpty() && sendOnResult -> {
+            send()
+          }
 
-          !held && pushToTalkOnly -> waitForHold()
+          // An error is not the end of the request: the user may have gone on without being understood. Only the quiet
+          // wait sends, and it restarts after unclear speech, a limited number of times so a noisy room cannot block it.
+          heard.isNotEmpty() && !held -> {
+            if (spoke) {
+              unclearPieces += 1
+              val allowed = if (soundsUnfinished(heard.toString())) MAX_UNCLEAR_UNFINISHED else MAX_UNCLEAR
+              if (unclearPieces > allowed) {
+                send()
+                return
+              }
+              sendAfterQuiet()
+            }
+            listenAgainSoon()
+          }
 
-          !held && idleTooLong() -> stop()
+          !held && pushToTalkOnly -> {
+            waitForHold()
+          }
 
-          else -> main.postDelayed({ if (_state.value == WearVoiceChatState.Listening) listen() }, RETRY_DELAY_MS)
+          !held && idleTooLong() -> {
+            stop()
+          }
+
+          else -> {
+            listenAgainSoon()
+          }
         }
       }
+
+      private fun listenAgainSoon() {
+        main.postDelayed({ if (_state.value == WearVoiceChatState.Listening) listen() }, RETRY_DELAY_MS)
+      }
+
+      private fun firstResult(results: Bundle?): String =
+        results
+          ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+          ?.firstOrNull()
+          ?.trim()
+          .orEmpty()
 
       override fun onBeginningOfSpeech() {
         speechActive = true
@@ -333,7 +380,12 @@ internal class WearVoiceChat(
 
       override fun onEndOfSpeech() = Unit
 
-      override fun onPartialResults(partialResults: Bundle?) = Unit
+      override fun onPartialResults(partialResults: Bundle?) {
+        val text = firstResult(partialResults)
+        if (text.isEmpty()) return
+        partial = text
+        onBeginningOfSpeech() // words are speech even when the recognizer never reported its start
+      }
 
       override fun onEvent(
         eventType: Int,
@@ -347,6 +399,9 @@ internal class WearVoiceChat(
 
     /** After a piece of speech, how long to wait for more before sending (covers mid-sentence pauses). */
     const val FOLLOW_UP_MS = 1_500L
+    const val UNFINISHED_FOLLOW_UP_MS = 5_000L
+    const val MAX_UNCLEAR = 1
+    const val MAX_UNCLEAR_UNFINISHED = 3
     const val IDLE_MILLIS = 30_000L
     const val RETRY_DELAY_MS = 300L
     const val PUSH_TO_TALK_IDLE_MS = 90_000L
