@@ -194,6 +194,12 @@ internal class WearDirectRuntime(
       locationPreciseEnabled = { true },
     )
 
+  private val trackCommands by lazy {
+    val app = context.applicationContext as WearApplication
+    // Stricter than [visible], which outlives the screen by a grace period in which no service may start.
+    WearTrackCommands(app.trackRecorder, isForeground = app::isActivityVisible)
+  }
+
   /** Watch-owned realtime Talk on the direct operator session; it never routes through the phone. */
   val talk =
     WearDirectTalkClient(
@@ -770,7 +776,7 @@ internal class WearDirectRuntime(
 
   private fun hasLocationPermission(): Boolean = context.hasPermission(Manifest.permission.ACCESS_FINE_LOCATION) || context.hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
 
-  /** Opens the node-role socket that answers location.get; it reuses the operator session's endpoint and trust. */
+  /** Opens the node-role socket that answers location.get and location.track.*; it reuses the operator session's endpoint and trust. */
   private fun startNodeSession(intent: Long) {
     if (store.locationMode.value == LocationMode.Off) return
     val (endpoint, fingerprint) =
@@ -810,7 +816,7 @@ internal class WearDirectRuntime(
           role = "node",
           scopes = emptyList(),
           caps = listOf("location"),
-          commands = listOf("location.get"),
+          commands = listOf("location.get") + WearTrackCommands.ALL,
           permissions = mapOf("location" to hasLocationPermission()),
           client =
             GatewayClientInfo(
@@ -833,7 +839,7 @@ internal class WearDirectRuntime(
   private suspend fun handleNodeInvoke(request: GatewayNodeInvokeRequest): GatewaySession.InvokeResult =
     when (request.command) {
       "location.get" -> locationHandler.handleLocationGet(request.paramsJson)
-      else -> GatewaySession.InvokeResult.error("INVALID_REQUEST", "unsupported watch command: ${request.command}")
+      else -> trackCommands.handle(request.command, request.paramsJson)
     }
 
   fun selectSession(

@@ -212,4 +212,9 @@
     <string name="watch_scope_command" tools:ignore="MissingTranslation">Command: %1$s</string>
     <string name="watch_scope_expiry_days" tools:ignore="MissingTranslation">Expires after %1$s days</string>
     <string name="watch_scope_expiry_until_revoked" tools:ignore="MissingTranslation">Valid until revoked or the automation changes</string>
+    <string name="watch_track_channel" tools:ignore="MissingTranslation">Track recording</string>
+    <string name="watch_track_recording" tools:ignore="MissingTranslation">Recording track</string>
+    <string name="watch_track_saving" tools:ignore="MissingTranslation">Sending track to Claw</string>
+    <string name="watch_track_waiting" tools:ignore="MissingTranslation">Tracks not sent yet: %1$d</string>
+    <string name="watch_track_stop" tools:ignore="MissingTranslation">Stop track</string>
 </resources>

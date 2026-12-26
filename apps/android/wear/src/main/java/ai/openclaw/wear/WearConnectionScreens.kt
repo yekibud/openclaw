@@ -150,6 +150,8 @@ private fun WearDirectContent(
   // never changes its own key (clearing it would cancel the send at its first suspension).
   val voiceSend = remember { mutableStateOf<Pair<Long, String>?>(null) }
   val scope = rememberCoroutineScope()
+  val trackRecorder = remember { (context.applicationContext as WearApplication).trackRecorder }
+  val tracks by trackRecorder.state.collectAsState()
   var voiceReading by remember { mutableStateOf<Job?>(null) }
   val voiceChat =
     remember {
@@ -789,6 +791,12 @@ private fun WearDirectContent(
       if (state.approvalsReady && state.approvals.isEmpty()) item { DirectText(stringResource(R.string.watch_no_approvals)) }
     } else {
       item { DirectText(state.status) }
+      if (tracks.recording != null) {
+        item { DirectText(stringResource(R.string.watch_track_recording)) }
+        item { SecondaryButton(stringResource(R.string.watch_track_stop), true) { scope.launch { trackRecorder.stop() } } }
+      } else if (tracks.waiting > 0) {
+        item { DirectText(stringResource(R.string.watch_track_waiting, tracks.waiting)) }
+      }
       item { SecondaryButton(stringResource(R.string.watch_sessions), state.connected) { page = "sessions" } }
       item { SecondaryButton(stringResource(R.string.watch_approvals), state.connected) { page = "approvals" } }
       val talkActive = state.talk.active || voiceActive

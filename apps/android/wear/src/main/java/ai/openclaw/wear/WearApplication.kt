@@ -8,6 +8,7 @@ import android.os.PowerManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -19,6 +20,8 @@ class WearApplication : Application() {
   }
 
   internal val directRuntime: WearDirectRuntime by lazy { WearDirectRuntime(this, processScope) }
+
+  internal val trackRecorder: WearTrackRecorder by lazy { WearTrackRecorder(this, WearTrackStore(File(filesDir, "tracks"))) }
 
   internal val spokenLog: WearSpokenLog by lazy { WearSpokenLog(File(filesDir, WearSpokenLog.FILE_NAME)) }
 
@@ -40,6 +43,7 @@ class WearApplication : Application() {
     visibleActivities.incrementAndGet()
     mainHandler.removeCallbacks(hideRunnable)
     directRuntime.setVisible(true)
+    processScope.launch { trackRecorder.recover() }
   }
 
   internal fun onActivityStopped() {
