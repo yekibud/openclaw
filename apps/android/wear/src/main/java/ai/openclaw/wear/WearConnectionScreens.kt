@@ -51,10 +51,8 @@ import androidx.wear.input.RemoteInputIntentHelper
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 
 @Composable
@@ -158,41 +156,29 @@ private fun WearDirectContent(
       WearVoiceChat(context.applicationContext) { text -> voiceSend.value = System.nanoTime() to text }
     }
   val unreachableText = stringResource(R.string.watch_voice_chat_unreachable)
+  val queuedText = stringResource(R.string.watch_voice_chat_queued)
+  val heldText = stringResource(R.string.watch_voice_chat_held)
   LaunchedEffect(voiceSend.value) {
     val text = voiceSend.value?.second ?: return@LaunchedEffect
-    // A socket kept from the background can be silently dead: check it first, as Talk does, so words are not lost.
-    if (!runtime.probeConnection()) awaitVoiceConnection(runtime)
-    // A previous send can still be waiting for its acknowledgement; retry briefly rather than drop the words.
-    val deadline = System.currentTimeMillis() + VOICE_CHAT_SEND_RETRY_MS
-    var accepted = false
-    while (!accepted) {
-      val sentAt = System.currentTimeMillis()
-      awaitingReplySince = sentAt
-      solicitedSinceHolder.value = sentAt
-      accepted = runtime.send(text, runtime.inputOwner())
-      if (accepted) break
-      awaitingReplySince = null
-      if (System.currentTimeMillis() > deadline) break
-      delay(VOICE_CHAT_SEND_STEP_MS)
-    }
-    if (accepted && awaitVoiceSendAck(runtime)) return@LaunchedEffect
-    if (accepted) {
-      // No acknowledgement: reconnect and resend once (same idempotency key, so the Gateway cannot run it twice).
-      android.util.Log.w("WearVoiceChat", "send not acknowledged; reconnecting and resending")
-      runtime.probeConnection()
-      awaitVoiceConnection(runtime)
-      withTimeoutOrNull(VOICE_CHAT_ACK_MS) { runtime.state.first { !it.sending } }
-      runtime.retrySend()
-      if (awaitVoiceSendAck(runtime)) return@LaunchedEffect
-    }
-    // Never wait in silence: say it did not get through, then listen (or wait for a hold) again.
-    android.util.Log.w("WearVoiceChat", "send failed; telling the user")
-    (context.applicationContext as? WearApplication)?.diagFile?.append("voice: send failed; telling the user")
+    val sentAt = System.currentTimeMillis()
+    awaitingReplySince = sentAt
+    solicitedSinceHolder.value = sentAt
+    val delivery = runtime.sendVoice(text)?.let { runtime.awaitVoiceDelivery(it, VOICE_CHAT_DELIVERY_MS) }
+    if (delivery == WearVoiceDelivery.Delivered) return@LaunchedEffect
+    // Never wait in silence: say what happens to the message, then listen (or wait for a hold) again.
+    val notice =
+      when (delivery) {
+        WearVoiceDelivery.Waiting -> queuedText
+        WearVoiceDelivery.Held -> heldText
+        else -> unreachableText
+      }
+    android.util.Log.w("WearVoiceChat", "send not delivered ($delivery); telling the user")
+    (context.applicationContext as? WearApplication)?.diagFile?.append("voice: send not delivered ($delivery); telling the user")
+    runtime.scheduleOutboxDelivery()
     awaitingReplySince = null
-    runtime.abandonPendingSend()
     voiceChat.replyStarted()
-    spokenLog?.record(WearSpokenLog.Source.NOTICE, unreachableText)
-    speaker.speak(unreachableText, WearSpeechPace(speechSpeed.rate, 0)) { voiceChat.replyFinished() }
+    spokenLog?.record(WearSpokenLog.Source.NOTICE, notice)
+    speaker.speak(notice, WearSpeechPace(speechSpeed.rate, 0)) { voiceChat.replyFinished() }
   }
   DisposableEffect(voiceChat) { onDispose { voiceChat.stop() } }
   val voiceState by voiceChat.state.collectAsState()
@@ -220,6 +206,7 @@ private fun WearDirectContent(
     awaitingReplySince = null // also lets the screen turn off again
     voiceChat.noAnswer()
   }
+  val queuedMessages by runtime.queuedMessages.collectAsState()
   val latestAssistant = state.messages.lastOrNull { it.role == "assistant" }
   val latestAssistantKey = latestAssistant?.let { "${it.id}:${it.timestamp}:${it.text.hashCode()}" }
   var seenAssistantKey by remember { mutableStateOf(latestAssistantKey) }
@@ -829,8 +816,18 @@ private fun WearDirectContent(
         item { MessageBubble(message.chatRole, parseReplyNavigation(WearSpokenLog.withoutNote(message.text)).text, truncated = message.textTruncated == true, onOpenReply = { openReply = runtime.openReply(message, state) }) }
       }
       state.streamText?.let { text -> item { StreamingBubble(text) } }
-      state.pendingSend?.let { pending ->
+      val pending = state.pendingSend?.takeIf { send -> queuedMessages.none { it.key == send.key } }
+      pending?.let {
         item { MessageBubble(WearChatRole.USER, WearSpokenLog.withoutNote(pending.message), truncated = false, onOpenReply = {}) }
+      }
+      queuedMessages.filter { it.gatewayId == state.selected?.stableId }.forEach { queued ->
+        val sendingNow = state.sending && state.pendingSend?.key == queued.key
+        item { MessageBubble(WearChatRole.USER, WearSpokenLog.withoutNote(queued.message), truncated = false, onOpenReply = {}) }
+        if (!sendingNow) {
+          item { DirectText(stringResource(if (queued.held) R.string.watch_message_held else R.string.watch_message_queued)) }
+          if (queued.held) item { SecondaryButton(stringResource(R.string.watch_send_now), true) { runtime.sendQueued(queued.key) } }
+          item { SecondaryButton(stringResource(R.string.watch_discard_message), true) { runtime.discardQueued(queued.key) } }
+        }
       }
       if (latestAssistant != null) {
         item {
@@ -851,7 +848,6 @@ private fun WearDirectContent(
           messageLauncher.launch(input("message", messageLabel))
         }
       }
-      val pending = state.pendingSend
       if (pending != null && !state.sending) {
         item { DirectText(stringResource(if (state.sendUnknown) R.string.watch_message_unconfirmed else R.string.message_not_sent)) }
         item { SecondaryButton(stringResource(R.string.retry), state.connected, runtime::retrySend) }
@@ -910,13 +906,12 @@ private const val VOICE_CHAT_REPLY_TIMEOUT_MS = 120_000L
 
 /** An answer that reached the history together with the end of the run is read instead of closing voice chat. */
 private const val VOICE_CHAT_LATE_ANSWER_MS = 1_500L
-private const val VOICE_CHAT_SEND_RETRY_MS = 10_000L
-private const val VOICE_CHAT_ACK_MS = 8_000L
-private const val VOICE_CHAT_CONNECT_MS = 10_000L
+
+/** A reconnect over LTE takes several seconds; after this the user hears that the message is waiting. */
+private const val VOICE_CHAT_DELIVERY_MS = 20_000L
 
 /** Pauses at least this long listen for an interruption (the recognizer needs about half a second to start). */
 private const val VOICE_CHAT_LISTENING_PAUSE_MS = 2_000L
-private const val VOICE_CHAT_SEND_STEP_MS = 500L
 
 /**
  * Read a low-power voice chat reply sentence by sentence. Long pauses listen for the user (they are silent, so the mic
@@ -944,13 +939,3 @@ private suspend fun readVoiceReply(
   }
   voiceChat.replyFinished()
 }
-
-private suspend fun awaitVoiceConnection(runtime: WearDirectRuntime) {
-  withTimeoutOrNull(VOICE_CHAT_CONNECT_MS) { runtime.state.first { it.connected } }
-}
-
-/** True once the Gateway acknowledged the send (pending cleared); false on timeout or an unconfirmed failure. */
-private suspend fun awaitVoiceSendAck(runtime: WearDirectRuntime): Boolean =
-  withTimeoutOrNull(VOICE_CHAT_ACK_MS) {
-    runtime.state.first { (it.pendingSend == null && !it.sending) || it.sendUnknown }
-  }?.let { !it.sendUnknown } ?: false

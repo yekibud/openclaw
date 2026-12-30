@@ -46,14 +46,17 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.io.File
 import java.util.UUID
 
 // A real watch coming back from the system voice screen reconnects through the public endpoint; that takes
@@ -61,6 +64,7 @@ import java.util.UUID
 private const val LEASE_WAIT_ATTEMPTS = 60
 private const val LEASE_WAIT_STEP_MS = 500L
 private const val MAX_SEND_CHARS = 4000
+private const val OUTBOX_RETRY_MS = 3_000L
 private const val WEAR_MAX_RECONNECT_DELAY_MS = 8_000L // the watch connects only while in use, so never wait 30–60 s
 
 internal val wearOperatorScopePolicy =
@@ -139,11 +143,14 @@ internal data class WearDirectState(
   val talkPlaying: Boolean = false,
 )
 
+internal enum class WearVoiceDelivery { Delivered, Waiting, Held }
+
 /** One foreground connection intent owns all direct transport, storage and conversation effects. */
 internal class WearDirectRuntime(
   private val context: Context,
   private val scope: CoroutineScope,
   private val store: WearGatewayStore = WearGatewayStore.create(context),
+  private val outbox: WearVoiceOutbox = WearVoiceOutbox(File(context.filesDir, WearVoiceOutbox.FILE_NAME)),
 ) {
   private val identity = DeviceIdentityStore.withPrefs(context, store)
   private val spokenLog: WearSpokenLog? get() = (context.applicationContext as? WearApplication)?.spokenLog
@@ -169,6 +176,7 @@ internal class WearDirectRuntime(
       WearDirectState(selected = store.registry.activeEntry(), gateways = store.registry.entries.value, locationMode = store.locationMode.value),
     )
   val state = mutableState.asStateFlow()
+  val queuedMessages = outbox.entries
 
   private data class Owner(
     val generation: Long,
@@ -396,6 +404,7 @@ internal class WearDirectRuntime(
       if (!stopped && state.value.selected != null) reconnect()
     } else {
       runCatching { connectivity.unregisterNetworkCallback(networkCallback) }
+      scheduleOutboxDelivery()
       // Phone Proxy keeps receiving replies in the background; only direct work retires here.
       if (!isPhoneProxySelected()) changeIntent { publish(it) { copy(status = "Paused") } }
     }
@@ -473,6 +482,7 @@ internal class WearDirectRuntime(
           } else {
             try {
               store.forget(id, identity.loadOrCreate().deviceId)
+              outbox.removeGateway(id)
               mutableState.value = mutableState.value.copy(gateways = store.registry.entries.value)
             } catch (error: CancellationException) {
               throw error
@@ -486,6 +496,7 @@ internal class WearDirectRuntime(
           synchronized(lock) {
             if (generation != intent) return@changeIntent
             store.forget(id, deviceId)
+            outbox.removeGateway(id)
           }
           publishRegistry(intent, clearConversation = true)
         }
@@ -759,6 +770,7 @@ internal class WearDirectRuntime(
     }
     startNodeSession(intent)
     refresh()
+    pumpOutbox()
   }
 
   /** Location is watch-owned: it never follows the phone's selector and stops with the direct session. */
@@ -921,7 +933,12 @@ internal class WearDirectRuntime(
       throw err
     } catch (_: GatewayRequestRejected) {
       true // the Gateway answered (e.g. scope denied), so the connection is alive
-    } catch (_: Throwable) {
+    } catch (err: Throwable) {
+      if (err is GatewayRequestNotEnqueued && !state.value.connected) {
+        // Nothing to probe. A forced reconnect would throw away the handshake under way, slow on LTE.
+        wakeConnection()
+        return false
+      }
       connectionLog("liveness probe failed: reconnecting")
       val session = synchronized(lock) { owner?.session }
       session?.reconnect()
@@ -1209,12 +1226,137 @@ internal class WearDirectRuntime(
     return true
   }
 
-  /** Voice chat gave up on a send the Gateway never acknowledged and told the user; let the next utterance go out. */
-  fun abandonPendingSend() {
+  /**
+   * Saves a spoken message and sends it, now or once connected, after any earlier unsent ones. Returns its key, or null
+   * when there is nothing to send or no Gateway to send it to.
+   */
+  fun sendVoice(message: String): String? {
+    val text = applySpokenDirectives(message.trim()).takeIf { it.isNotEmpty() && it.length <= MAX_SEND_CHARS } ?: return null
+    val key =
+      synchronized(lock) {
+        val state = mutableState.value
+        val gatewayId = state.selected?.stableId ?: return null
+        val note = spokenLog?.takeNoteForNextMessage().orEmpty()
+        val attempt = WearDirectSend(state.sessionKey.orEmpty(), (note + text).take(MAX_SEND_CHARS), state.sessionAgentId)
+        outbox.add(attempt.queued(gatewayId))
+        attempt.key
+      }
+    scope.launch {
+      // A socket kept from the background can be silently dead; after a failed probe the new connection sends it.
+      if (probeConnection()) pumpOutbox()
+    }
+    return key
+  }
+
+  suspend fun awaitVoiceDelivery(
+    key: String,
+    timeoutMillis: Long,
+  ): WearVoiceDelivery {
+    val settled =
+      withTimeoutOrNull(timeoutMillis) {
+        outbox.entries.first { entries -> entries.none { it.key == key && !it.held } }
+      } ?: return WearVoiceDelivery.Waiting
+    return if (settled.any { it.key == key }) WearVoiceDelivery.Held else WearVoiceDelivery.Delivered
+  }
+
+  /** Waits until no message can be sent without the user; true when some are still unsent at the timeout. */
+  suspend fun awaitOutboxDelivery(timeoutMillis: Long): Boolean {
+    if (stopped) return false
+    withTimeoutOrNull(timeoutMillis) { outbox.entries.first { nextQueued() == null } }
+    holdOverdueMessages()
+    return !stopped && nextQueued() != null
+  }
+
+  fun scheduleOutboxDelivery() {
+    if (!stopped && nextQueued() != null) WearOutboxJobService.schedule(context)
+  }
+
+  /** The user chose to send a held message after all. */
+  fun sendQueued(key: String) {
+    outbox.edit(key) { it.copy(queuedAtMillis = System.currentTimeMillis(), submittedAtMillis = null, held = false) }
+    pumpOutbox()
+  }
+
+  fun discardQueued(key: String) {
     synchronized(lock) {
       val state = mutableState.value
-      if (!state.sending) mutableState.value = state.copy(pendingSend = null, sendUnknown = false)
+      if (state.pendingSend?.key == key) {
+        if (state.sending) return
+        mutableState.value = state.copy(pendingSend = null, sendUnknown = false)
+      }
+      outbox.remove(key)
     }
+    pumpOutbox()
+  }
+
+  private fun nextQueued(): WearQueuedMessage? = state.value.selected?.let { outbox.next(it.stableId, System.currentTimeMillis()) }
+
+  private fun holdOverdueMessages() {
+    if (outbox.holdOverdue(System.currentTimeMillis()) > 0) WearReplyNotifier(context).showUnsentMessage()
+  }
+
+  private fun WearDirectSend.queued(gatewayId: String) = WearQueuedMessage(key, gatewayId, sessionKey.ifEmpty { null }, agentId, message, System.currentTimeMillis())
+
+  /** Sends the oldest queued message; its acknowledgement sends the next one. */
+  private fun pumpOutbox() {
+    holdOverdueMessages()
+    val attempt =
+      synchronized(lock) {
+        if (mutableState.value.sending) return
+        val current = mutableState.value.pendingSend
+        if (current != null && outbox.entries.value.any { it.key == current.key && it.held }) {
+          mutableState.value = mutableState.value.copy(pendingSend = null, sendUnknown = false)
+        }
+        val state = mutableState.value
+        if (!state.connected) return
+        val gatewayId = state.selected?.stableId ?: return
+        if (state.pendingSend != null && state.pendingSend.key in outbox) return@synchronized state.pendingSend
+        val next = nextQueued() ?: return
+        // A parked typed message would block the queue: it goes first, or waits for the user if it may have arrived.
+        val parked = state.pendingSend
+        if (parked != null) outbox.addFirst(parked.queued(gatewayId).copy(held = state.sendUnknown))
+        val entry = if (parked != null && !state.sendUnknown) parked.queued(gatewayId) else next
+        val sessionKey = entry.sessionKey ?: state.sessionKey ?: return
+        WearDirectSend(sessionKey, entry.message, entry.agentId, entry.key).also {
+          lastSendKey = it.key
+          mutableState.value = state.copy(pendingSend = it, sendUnknown = false, unansweredSend = null, error = null)
+        }
+      }
+    send(attempt)
+  }
+
+  private fun retryQueuedLater(
+    attempt: WearDirectSend,
+    error: Exception,
+  ) {
+    val queued = attempt.key in outbox
+    if (!queued && nextQueued() == null) return
+    if (queued && error is GatewayRequestRejected && error.gatewayError.code != "UNAVAILABLE") {
+      synchronized(lock) {
+        val state = mutableState.value
+        if (state.pendingSend === attempt) mutableState.value = state.copy(pendingSend = null, sending = false, sendUnknown = false)
+        outbox.edit(attempt.key) { it.copy(held = true) }
+      }
+      WearReplyNotifier(context).showUnsentMessage()
+      pumpOutbox()
+      return
+    }
+    scope.launch {
+      delay(OUTBOX_RETRY_MS)
+      if (probeConnection()) pumpOutbox()
+    }
+  }
+
+  private fun settleQueued(attempt: WearDirectSend) {
+    synchronized(lock) {
+      // The route may have changed since the send, so the acknowledgement's own commit can have been refused.
+      val state = mutableState.value
+      if (state.pendingSend === attempt && attempt.key in outbox) {
+        mutableState.value = state.copy(pendingSend = null, sending = false, sendUnknown = false)
+      }
+      outbox.remove(attempt.key)
+    }
+    pumpOutbox()
   }
 
   fun retrySend() {
@@ -1263,6 +1405,8 @@ internal class WearDirectRuntime(
       admitted = chatRevision to transcriptRevision
     }
     val (revision, transcript) = admitted ?: return false
+    val firstSubmission = outbox.entries.value.any { it.key == attempt.key && it.submittedAtMillis == null }
+    if (firstSubmission) outbox.edit(attempt.key) { it.copy(submittedAtMillis = System.currentTimeMillis()) }
     scope.launch {
       val result =
         try {
@@ -1289,6 +1433,8 @@ internal class WearDirectRuntime(
               )
           }
           if (error is CancellationException) throw error
+          if (firstSubmission && error is GatewayRequestDefinitiveFailure) outbox.edit(attempt.key) { it.copy(submittedAtMillis = null) }
+          retryQueuedLater(attempt, error)
           return@launch
         }
       var reconcile = false
@@ -1296,7 +1442,7 @@ internal class WearDirectRuntime(
         // ACK settles delivery; newer chat events retain ownership of run state and history.
         val unchanged = chatRevision == revision
         val active = result.text("status") in setOf("started", "in_flight")
-        val adoptRun = unchanged && active
+        val adoptRun = unchanged && active && attempt.sessionKey == mutableState.value.sessionKey
         // Transcript events can belong to another run. Settle the ACK, then read
         // fresh canonical state instead of treating an earlier snapshot as completion.
         reconcile = unchanged && (!active || transcriptRevision != transcript)
@@ -1313,6 +1459,7 @@ internal class WearDirectRuntime(
               },
           )
       }
+      settleQueued(attempt)
       if (reconcile) {
         try {
           loadHistory(request, expectedChatRevision = revision)

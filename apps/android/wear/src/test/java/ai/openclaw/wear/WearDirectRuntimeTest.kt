@@ -7,6 +7,7 @@ import ai.openclaw.app.gateway.GatewayRegistryEntryKind
 import ai.openclaw.app.gateway.GatewayRegistryStore
 import ai.openclaw.wear.shared.WearReplyText
 import ai.openclaw.wear.shared.WearReplyTextStatus
+import android.app.job.JobScheduler
 import android.content.Context
 import android.content.SharedPreferences
 import kotlinx.coroutines.CoroutineScope
@@ -646,6 +647,120 @@ class WearDirectRuntimeTest {
         withTimeout(8000) { job.cancelAndJoin() }
         gateway.server.shutdown()
       }
+    }
+
+  private class VoiceFixture(
+    val gateway: Gateway,
+    val runtime: WearDirectRuntime,
+  )
+
+  private fun voiceTest(block: suspend VoiceFixture.() -> Unit) =
+    runBlocking {
+      val gateway = Gateway()
+      val job = SupervisorJob()
+      val runtime = runtime(CoroutineScope(job + Dispatchers.Default))
+      try {
+        runtime.setVisible(true)
+        runtime.setup(gateway.setupCode())
+        withTimeout(8000) { runtime.state.first { it.connected && it.approvalsReady } }
+        VoiceFixture(gateway, runtime).block()
+      } finally {
+        runtime.disconnect()
+        runtime.setVisible(false)
+        withTimeout(8000) { job.cancelAndJoin() }
+        gateway.server.shutdown()
+      }
+    }
+
+  private suspend fun VoiceFixture.goOffline() {
+    runtime.setVisible(false)
+    withTimeout(8000) { runtime.state.first { !it.busy && !it.connected } }
+  }
+
+  @Test
+  fun messagesSpokenOfflineAreSentInOrderOnReconnect() =
+    voiceTest {
+      goOffline()
+      val milk = checkNotNull(runtime.sendVoice("add milk"))
+      val eggs = checkNotNull(runtime.sendVoice("add eggs"))
+      assertEquals(WearVoiceDelivery.Waiting, runtime.awaitVoiceDelivery(milk, 200))
+      assertTrue(gateway.sends.tryReceive().isFailure)
+      runtime.scheduleOutboxDelivery()
+      val scheduler = RuntimeEnvironment.getApplication().getSystemService(JobScheduler::class.java)
+      assertEquals(
+        WearOutboxJobService::class.java.name,
+        scheduler.allPendingJobs
+          .single()
+          .service.className,
+      )
+
+      runtime.setVisible(true)
+      val sent = withTimeout(8000) { List(2) { gateway.sends.receive() } }
+      assertEquals(listOf("add milk", "add eggs"), sent.map { it.text("message") })
+      assertEquals(listOf(milk, eggs), sent.map { it.text("idempotencyKey") })
+      assertEquals(WearVoiceDelivery.Delivered, runtime.awaitVoiceDelivery(eggs, 8000))
+      withTimeout(8000) { runtime.state.first { it.pendingSend == null && !it.sending } }
+      assertTrue("Each message is sent once", gateway.sends.tryReceive().isFailure)
+    }
+
+  @Test
+  fun unacknowledgedVoiceMessageIsResentWithTheSameKeyAfterTheConnectionDrops() =
+    voiceTest {
+      gateway.answerSend = false
+      val key = checkNotNull(runtime.sendVoice("add milk"))
+      withTimeout(8000) { gateway.sends.receive() }
+      gateway.answerSend = true
+      val socket = withTimeout(8000) { gateway.operatorSockets.receive() }
+      assertTrue(socket.close(1000, "Fixture peer disconnected"))
+      assertEquals(key, withTimeout(8000) { gateway.sends.receive() }.text("idempotencyKey"))
+      assertEquals(WearVoiceDelivery.Delivered, runtime.awaitVoiceDelivery(key, 8000))
+    }
+
+  @Test
+  fun rejectedVoiceMessageWaitsForTheUserWithoutBlockingTheNext() =
+    voiceTest {
+      gateway.rejectSend = true
+      val rejected = checkNotNull(runtime.sendVoice("add milk"))
+      assertEquals(WearVoiceDelivery.Held, runtime.awaitVoiceDelivery(rejected, 8000))
+      gateway.sends.receive()
+      gateway.rejectSend = false
+      val next = checkNotNull(runtime.sendVoice("add eggs"))
+      assertEquals(WearVoiceDelivery.Delivered, runtime.awaitVoiceDelivery(next, 8000))
+      assertEquals("add eggs", gateway.sends.receive().text("message"))
+      runtime.sendQueued(rejected)
+      assertEquals("add milk", withTimeout(8000) { gateway.sends.receive() }.text("message"))
+      assertEquals(WearVoiceDelivery.Delivered, runtime.awaitVoiceDelivery(rejected, 8000))
+    }
+
+  @Test
+  fun parkedTypedMessageGoesBeforeTheVoiceMessage() =
+    voiceTest {
+      val input = runtime.inputOwner()
+      goOffline()
+      runtime.send("typed", input)
+      val spoken = checkNotNull(runtime.sendVoice("spoken"))
+      runtime.setVisible(true)
+      val sent = withTimeout(8000) { List(2) { gateway.sends.receive() } }
+      assertEquals(listOf("typed", "spoken"), sent.map { it.text("message") })
+      assertEquals(WearVoiceDelivery.Delivered, runtime.awaitVoiceDelivery(spoken, 8000))
+    }
+
+  @Test
+  fun probeWhileConnectingKeepsTheHandshakeUnderWay() =
+    voiceTest {
+      goOffline()
+      gateway.holdOperatorHello = true
+      do {
+        val earlier = gateway.operatorSockets.tryReceive()
+      } while (earlier.isSuccess)
+      runtime.setVisible(true)
+      val releaseHello = withTimeout(8000) { gateway.operatorHellos.receive() }
+      gateway.holdOperatorHello = false
+      assertFalse(runtime.probeConnection())
+      releaseHello()
+      withTimeout(8000) { runtime.state.first { it.connected } }
+      assertTrue(gateway.operatorSockets.tryReceive().isSuccess)
+      assertTrue("The probe must not open a second connection", gateway.operatorSockets.tryReceive().isFailure)
     }
 
   @Test

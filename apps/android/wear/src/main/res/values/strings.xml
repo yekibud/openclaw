@@ -167,6 +167,13 @@
     <string name="watch_voice_chat_listening" tools:ignore="MissingTranslation">Listening… (hold the screen for push-to-talk)</string>
     <string name="watch_voice_chat_thinking" tools:ignore="MissingTranslation">Asking Claw…</string>
     <string name="watch_voice_chat_unreachable" tools:ignore="MissingTranslation">I couldn\'t reach Claw. Please try again in a moment.</string>
+    <string name="watch_voice_chat_queued" tools:ignore="MissingTranslation">No connection. I\'ll send that when I\'m back online.</string>
+    <string name="watch_voice_chat_held" tools:ignore="MissingTranslation">That message was not sent. Check it on the chat page.</string>
+    <string name="watch_message_queued" tools:ignore="MissingTranslation">Waiting for a connection</string>
+    <string name="watch_message_held" tools:ignore="MissingTranslation">Not confirmed as sent. Send it now?</string>
+    <string name="watch_send_now" tools:ignore="MissingTranslation">Send</string>
+    <string name="notification_unsent_title" tools:ignore="MissingTranslation">Unsent message</string>
+    <string name="notification_unsent_text" tools:ignore="MissingTranslation">Open the chat to send or discard it.</string>
     <string name="watch_voice_chat_waiting" tools:ignore="MissingTranslation">Hold the screen to talk (double tap: hands-free)</string>
     <string name="watch_voice_chat_speaking" tools:ignore="MissingTranslation">Speaking… (tap, or talk in a pause, to interrupt)</string>
     <string name="watch_talk_engine" tools:ignore="MissingTranslation">Talk</string>

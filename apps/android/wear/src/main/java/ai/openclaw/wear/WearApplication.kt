@@ -37,7 +37,25 @@ class WearApplication : Application() {
   private val visibleActivities = AtomicInteger()
 
   private val mainHandler = Handler(Looper.getMainLooper())
-  private val hideRunnable = Runnable { if (visibleActivities.get() == 0) directRuntime.setVisible(false) }
+  private val hideRunnable = Runnable { hideIfUnused() }
+
+  @Volatile private var deliveringOutbox = false
+
+  private fun hideIfUnused() {
+    if (visibleActivities.get() == 0 && !deliveringOutbox) directRuntime.setVisible(false)
+  }
+
+  /** Connects without the UI to send queued spoken messages; true when some still wait for a connection. */
+  internal suspend fun deliverOutbox(): Boolean {
+    deliveringOutbox = true
+    try {
+      directRuntime.setVisible(true)
+      return directRuntime.awaitOutboxDelivery(OUTBOX_DELIVERY_MS)
+    } finally {
+      deliveringOutbox = false
+      if (!mainHandler.hasCallbacks(hideRunnable)) hideIfUnused()
+    }
+  }
 
   internal fun onActivityStarted() {
     visibleActivities.incrementAndGet()
@@ -63,6 +81,7 @@ class WearApplication : Application() {
 
   private companion object {
     const val HIDE_GRACE_MS = 120_000L
+    const val OUTBOX_DELIVERY_MS = 60_000L
     const val SCREEN_OFF_HIDE_GRACE_MS = 15_000L
   }
 }

@@ -81,6 +81,11 @@
             android:foregroundServiceType="microphone" />
 
         <service
+            android:name=".WearOutboxJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <service
             android:name=".WearTrackService"
             android:exported="false"
             android:foregroundServiceType="location" />

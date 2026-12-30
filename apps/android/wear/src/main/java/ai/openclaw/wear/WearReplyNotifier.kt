@@ -76,6 +76,13 @@ internal class WearReplyNotifier(
     }
   }
 
+  /** A spoken message waits for the user to send or discard it. */
+  fun showUnsentMessage() {
+    notify(UNSENT_TAG) {
+      replyNotification(context.getString(R.string.notification_unsent_title), context.getString(R.string.notification_unsent_text)).build()
+    }
+  }
+
   private fun replyNotification(
     title: String,
     text: String,
@@ -160,6 +167,7 @@ internal class WearReplyNotifier(
 
   private companion object {
     const val CHANNEL_ID = "openclaw_wear_replies"
+    const val UNSENT_TAG = "ai.openclaw.wear.UNSENT"
   }
 }
 
