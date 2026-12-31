@@ -65,6 +65,7 @@ private const val LEASE_WAIT_ATTEMPTS = 60
 private const val LEASE_WAIT_STEP_MS = 500L
 private const val MAX_SEND_CHARS = 4000
 private const val OUTBOX_RETRY_MS = 3_000L
+private const val LATE_DELIVERY_MS = 20_000L
 private const val WEAR_MAX_RECONNECT_DELAY_MS = 8_000L // the watch connects only while in use, so never wait 30–60 s
 
 internal val wearOperatorScopePolicy =
@@ -1348,6 +1349,11 @@ internal class WearDirectRuntime(
   }
 
   private fun settleQueued(attempt: WearDirectSend) {
+    outbox.entries.value.firstOrNull { it.key == attempt.key }?.let { entry ->
+      val age = System.currentTimeMillis() - entry.queuedAtMillis
+      // claw-home tools/watch_delivery.py reads this line.
+      if (age > LATE_DELIVERY_MS) connectionLog("voice: delivered late seconds=${age / 1000}")
+    }
     synchronized(lock) {
       // The route may have changed since the send, so the acknowledgement's own commit can have been refused.
       val state = mutableState.value
